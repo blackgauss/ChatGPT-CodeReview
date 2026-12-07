@@ -76,6 +76,7 @@ export class Chat {
         '      "hunk_header": string, // The @@ hunk header (e.g., "@@ -10,5 +10,7 @@"), optional\n' +
         '      "lgtm": boolean, // true if this hunk looks good, false if there are concerns\n' +
         '      "review_comment": string // Your detailed review comments for this hunk. Can use markdown syntax. Empty string if lgtm is true.\n' +
+        '      "severity": string // "blocker" (must be fixed before merge) or "nit" (smaller or optional — fix it here or rotate it into a follow-up)\n' +
         '    }\n' +
         '  ]\n' +
         '}\n' +
@@ -87,7 +88,7 @@ export class Chat {
     `;
   };
 
-  public codeReview = async (patch: string): Promise<Array<{ lgtm: boolean, review_comment: string, hunk_header?: string }> | { lgtm: boolean, review_comment: string, hunk_header?: string }> => {
+  public codeReview = async (patch: string): Promise<Array<{ lgtm: boolean, review_comment: string, severity?: string, hunk_header?: string }> | { lgtm: boolean, review_comment: string, severity?: string, hunk_header?: string }> => {
     if (!patch) {
       return {
         lgtm: true,

@@ -147173,6 +147173,12 @@ const robot = (app) => {
         }
         console.time('gpt cost');
         const ress = [];
+        // Severity taxonomy (patch 2): every posted comment is tagged
+        // [blocker] or [nit]; anything the model does not explicitly mark a
+        // blocker counts as a nit. The counts go into the summary so the
+        // review-loop rule is mechanical: an all-nit round is safe to merge
+        // and rotate into a follow-up PR.
+        const sevCounts = { blocker: 0, nit: 0 };
         for (let i = 0; i < changedFiles.length; i++) {
             const file = changedFiles[i];
             const patch = file.patch || '';
@@ -147203,9 +147209,12 @@ const robot = (app) => {
                                 continue;
                             }
                         }
+                        const severity =
+                            String(review.severity ?? '').trim().toLowerCase() === 'blocker' ? 'blocker' : 'nit';
+                        sevCounts[severity]++;
                         ress.push({
                             path: file.filename,
-                            body: review.review_comment,
+                            body: `[${severity}] ${review.review_comment}`,
                             line: line,
                             side: side,
                         });
@@ -147222,7 +147231,11 @@ const robot = (app) => {
                 repo: repo.repo,
                 owner: repo.owner,
                 pull_number: context.pullRequest().pull_number,
-                body: ress.length ? `Code review by ${process.env.MODEL || "ChatGPT"}` : "LGTM 👍",
+                body: ress.length
+                    ? sevCounts.blocker > 0
+                        ? `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.blocker} blocker${sevCounts.blocker === 1 ? "" : "s"}, ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}`
+                        : `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}, no blockers — merge or rotate per the review-loop rule`
+                    : "LGTM 👍",
                 event: 'COMMENT',
                 commit_id: context.payload.pull_request.head.sha,
                 comments: ress,
@@ -147326,6 +147339,7 @@ class Chat {
             '      "hunk_header": string, // The @@ hunk header (e.g., "@@ -10,5 +10,7 @@"), optional\n' +
             '      "lgtm": boolean, // true if this hunk looks good, false if there are concerns\n' +
             '      "review_comment": string // Your detailed review comments for this hunk. Can use markdown syntax. Empty string if lgtm is true.\n' +
+            '      "severity": string // "blocker" (must be fixed before merge) or "nit" (smaller or optional — fix it here or rotate it into a follow-up)\n' +
             '    }\n' +
             '  ]\n' +
             '}\n' +

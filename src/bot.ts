@@ -103,7 +103,11 @@ export const robot = (app: Probot) => {
           const botReview = reviews
             .slice()
             .reverse()
-            .find((r) => r.body && (r.body.startsWith('Code review by ChatGPT') || r.body.startsWith('LGTM')));
+            // Find the most recent review created by this bot (we mark our
+            // reviews with a body). The prefix is matched without the model
+            // name: the summary is labelled with the configured MODEL, and
+            // carries a severity-count suffix on top.
+            .find((r) => r.body && (r.body.startsWith('Code review by') || r.body.startsWith('LGTM')));
 
           if (botReview?.commit_id) {
             const {
@@ -189,6 +193,12 @@ export const robot = (app: Probot) => {
       console.time('gpt cost');
 
       const ress = [];
+      // Severity taxonomy (patch 2): every posted comment is tagged
+      // [blocker] or [nit]; anything the model does not explicitly mark a
+      // blocker counts as a nit. The counts go into the summary so the
+      // review-loop rule is mechanical: an all-nit round is safe to merge
+      // and rotate into a follow-up PR.
+      const sevCounts = { blocker: 0, nit: 0 };
 
       for (let i = 0; i < changedFiles.length; i++) {
         const file = changedFiles[i];
@@ -227,9 +237,12 @@ export const robot = (app: Probot) => {
                 }
               }
 
+              const severity: 'blocker' | 'nit' =
+                String(review.severity ?? '').trim().toLowerCase() === 'blocker' ? 'blocker' : 'nit';
+              sevCounts[severity]++;
               ress.push({
                 path: file.filename,
-                body: review.review_comment,
+                body: `[${severity}] ${review.review_comment}`,
                 line: line,
                 side: side,
               })
@@ -245,7 +258,11 @@ export const robot = (app: Probot) => {
           repo: repo.repo,
           owner: repo.owner,
           pull_number: context.pullRequest().pull_number,
-          body: ress.length ? "Code review by ChatGPT" : "LGTM 👍",
+          body: ress.length
+            ? sevCounts.blocker > 0
+              ? `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.blocker} blocker${sevCounts.blocker === 1 ? "" : "s"}, ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}`
+              : `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}, no blockers — merge or rotate per the review-loop rule`
+            : "LGTM 👍",
           event: 'COMMENT',
           commit_id: context.payload.pull_request.head.sha,
           comments: ress,
