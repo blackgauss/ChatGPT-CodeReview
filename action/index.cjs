@@ -147183,6 +147183,9 @@ const robot = (app) => {
         // review-loop rule is mechanical: an all-nit round is safe to merge
         // and rotate into a follow-up PR.
         const sevCounts = { blocker: 0, nit: 0 };
+        // Patch 3: how many comments the anchor guard dropped. Surfaced in the
+        // review body so a silently truncated review is visible.
+        let skippedUnanchored = 0;
         for (let i = 0; i < changedFiles.length; i++) {
             const file = changedFiles[i];
             const patch = file.patch || '';
@@ -147219,6 +147222,7 @@ const robot = (app) => {
                         // sometimes returns a comment with no hunk header; skip it,
                         // logged, instead of losing every other comment with it.
                         if (line === undefined) {
+                            skippedUnanchored++;
                             loglevel_1.default.warn(`unanchored comment skipped on ${file.filename}: ${String(review.review_comment).slice(0, 80)}`);
                             continue;
                         }
@@ -147239,15 +147243,18 @@ const robot = (app) => {
             }
         }
         try {
+            const anchorNote = skippedUnanchored > 0
+                ? ` — ${skippedUnanchored} unanchored comment${skippedUnanchored === 1 ? "" : "s"} skipped (no hunk header)`
+                : "";
             await context.octokit.pulls.createReview({
                 repo: repo.repo,
                 owner: repo.owner,
                 pull_number: context.pullRequest().pull_number,
                 body: ress.length
                     ? sevCounts.blocker > 0
-                        ? `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.blocker} blocker${sevCounts.blocker === 1 ? "" : "s"}, ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}`
-                        : `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}, no blockers — merge or rotate per the review-loop rule`
-                    : "LGTM 👍",
+                        ? `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.blocker} blocker${sevCounts.blocker === 1 ? "" : "s"}, ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}${anchorNote}`
+                        : `Code review by ${process.env.MODEL || "ChatGPT"} — ${sevCounts.nit} nit${sevCounts.nit === 1 ? "" : "s"}, no blockers — merge or rotate per the review-loop rule${anchorNote}`
+                    : `LGTM 👍${anchorNote}`,
                 event: 'COMMENT',
                 commit_id: context.payload.pull_request.head.sha,
                 comments: ress,
