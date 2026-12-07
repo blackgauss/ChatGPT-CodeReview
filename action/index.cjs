@@ -147106,7 +147106,7 @@ const robot = (app) => {
                 const botReview = reviews
                     .slice()
                     .reverse()
-                    .find((r) => r.body && (r.body.startsWith('Code review by ChatGPT') || r.body.startsWith('LGTM')));
+                    .find((r) => r.body && (r.body.startsWith('Code review by') || r.body.startsWith('LGTM')));
                 if (botReview?.commit_id) {
                     const { data: { files, commits: newCommits }, } = await context.octokit.repos.compareCommits({
                         owner: repo.owner,
@@ -147222,7 +147222,7 @@ const robot = (app) => {
                 repo: repo.repo,
                 owner: repo.owner,
                 pull_number: context.pullRequest().pull_number,
-                body: ress.length ? "Code review by ChatGPT" : "LGTM 👍",
+                body: ress.length ? `Code review by ${process.env.MODEL || "ChatGPT"}` : "LGTM 👍",
                 event: 'COMMENT',
                 commit_id: context.payload.pull_request.head.sha,
                 comments: ress,
