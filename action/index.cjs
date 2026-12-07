@@ -147106,6 +147106,10 @@ const robot = (app) => {
                 const botReview = reviews
                     .slice()
                     .reverse()
+                    // Find the most recent review created by this bot (we mark our
+                    // reviews with a body). The prefix is matched without the model
+                    // name: the summary is labelled with the configured MODEL, and
+                    // carries a severity-count suffix on top.
                     .find((r) => r.body && (r.body.startsWith('Code review by') || r.body.startsWith('LGTM')));
                 if (botReview?.commit_id) {
                     const { data: { files, commits: newCommits }, } = await context.octokit.repos.compareCommits({
@@ -147209,8 +147213,16 @@ const robot = (app) => {
                                 continue;
                             }
                         }
-                        const severity =
-                            String(review.severity ?? '').trim().toLowerCase() === 'blocker' ? 'blocker' : 'nit';
+                        // Patch 3: an unanchored comment 422s the whole review —
+                        // GitHub's DraftPullRequestReviewComment requires `position`
+                        // when `line` is absent (and rejects `side` there). The model
+                        // sometimes returns a comment with no hunk header; skip it,
+                        // logged, instead of losing every other comment with it.
+                        if (line === undefined) {
+                            loglevel_1.default.warn(`unanchored comment skipped on ${file.filename}: ${String(review.review_comment).slice(0, 80)}`);
+                            continue;
+                        }
+                        const severity = String(review.severity ?? '').trim().toLowerCase() === 'blocker' ? 'blocker' : 'nit';
                         sevCounts[severity]++;
                         ress.push({
                             path: file.filename,

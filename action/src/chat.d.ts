@@ -13,10 +13,12 @@ export declare class Chat {
     codeReview: (patch: string) => Promise<Array<{
         lgtm: boolean;
         review_comment: string;
+        severity?: string;
         hunk_header?: string;
     }> | {
         lgtm: boolean;
         review_comment: string;
+        severity?: string;
         hunk_header?: string;
     }>;
 }

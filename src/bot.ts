@@ -237,6 +237,18 @@ export const robot = (app: Probot) => {
                 }
               }
 
+              // Patch 3: an unanchored comment 422s the whole review —
+              // GitHub's DraftPullRequestReviewComment requires `position`
+              // when `line` is absent (and rejects `side` there). The model
+              // sometimes returns a comment with no hunk header; skip it,
+              // logged, instead of losing every other comment with it.
+              if (line === undefined) {
+                log.warn(
+                  `unanchored comment skipped on ${file.filename}: ${String(review.review_comment).slice(0, 80)}`,
+                );
+                continue;
+              }
+
               const severity: 'blocker' | 'nit' =
                 String(review.severity ?? '').trim().toLowerCase() === 'blocker' ? 'blocker' : 'nit';
               sevCounts[severity]++;
