@@ -147334,6 +147334,7 @@ async function reviewContext(context, filename, patch, prFiles, repo) {
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.Chat = void 0;
 const openai_1 = __nccwpck_require__(60047);
+const salvage_1 = __nccwpck_require__(65569);
 const reasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const isReasoningEffort = (effort) => reasoningEfforts.includes(effort);
 class Chat {
@@ -147425,7 +147426,8 @@ ${patch}
         console.time('code-review cost');
         const prompt = this.generatePrompt(patch, context);
         const isReasoning = this.isReasoningModel;
-        const res = await this.openai.chat.completions.create({
+        const baseMaxTokens = process.env.max_tokens ? +process.env.max_tokens : undefined;
+        const call = (maxTokens) => this.openai.chat.completions.create({
             messages: [
                 {
                     role: 'user',
@@ -147437,14 +147439,13 @@ ${patch}
                 temperature: +(process.env.temperature || 0) || 1,
                 top_p: +(process.env.top_p || 0) || 1,
             }),
-            max_tokens: process.env.max_tokens ? +process.env.max_tokens : undefined,
+            max_tokens: maxTokens,
             ...this.reasoningEffortOption,
             response_format: { type: "json_object" },
         });
-        console.timeEnd('code-review cost');
-        if (res.choices.length) {
+        const parse = (content) => {
             try {
-                const json = JSON.parse(res.choices[0].message.content || "");
+                const json = JSON.parse(content);
                 // If response has a 'reviews' array, return it directly
                 if (json.reviews && Array.isArray(json.reviews)) {
                     return json.reviews;
@@ -147452,17 +147453,51 @@ ${patch}
                 // Otherwise, treat as a single review response
                 return json;
             }
-            catch (e) {
-                return {
-                    lgtm: false,
-                    hunk_header: patch.split('\n')[0].startsWith('@@') ? patch.split('\n')[0] : undefined,
-                    review_comment: res.choices[0].message.content || ""
-                };
+            catch {
+                return undefined;
+            }
+        };
+        const res = await call(baseMaxTokens);
+        console.timeEnd('code-review cost');
+        if (!res.choices.length) {
+            return {
+                lgtm: true,
+                review_comment: ""
+            };
+        }
+        const content = res.choices[0].message.content || "";
+        const parsed = parse(content);
+        let retryContent = "";
+        if (parsed !== undefined)
+            return parsed;
+        // Patch 5: the response did not parse, usually because it hit max_tokens
+        // mid-JSON. Retry once with double the budget (4096 when unset), then
+        // recover the complete items, and never post raw model output.
+        console.warn(`review response did not parse (finish_reason=${res.choices[0].finish_reason}); retrying with more tokens`);
+        try {
+            const retry = await call((baseMaxTokens ?? 4096) * 2);
+            if (retry.choices.length) {
+                retryContent = retry.choices[0].message.content || "";
+                const retried = parse(retryContent);
+                if (retried !== undefined)
+                    return retried;
+                console.warn(`retry did not parse either (finish_reason=${retry.choices[0].finish_reason}); salvaging`);
             }
         }
+        catch (e) {
+            console.warn(`retry failed: ${e}; salvaging the first response`);
+        }
+        // Keep whichever response yields more complete items.
+        const fromFirst = (0, salvage_1.salvageReviews)(content);
+        const fromRetry = (0, salvage_1.salvageReviews)(retryContent);
+        const salvaged = fromRetry.length >= fromFirst.length ? fromRetry : fromFirst;
+        if (salvaged.length)
+            return salvaged;
         return {
-            lgtm: true,
-            review_comment: ""
+            lgtm: false,
+            severity: 'nit',
+            hunk_header: patch.split('\n')[0].startsWith('@@') ? patch.split('\n')[0] : undefined,
+            review_comment: salvage_1.UNPARSED_NOTE,
         };
     };
 }
@@ -147599,6 +147634,74 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 const loglevel_1 = __importDefault(__nccwpck_require__(78063));
 loglevel_1.default.setLevel(process.env.LOG_LEVEL || "info");
 exports["default"] = loglevel_1.default;
+
+
+/***/ }),
+
+/***/ 65569:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+// Patch 5: recover the complete review items from a response that was cut
+// off (usually at max_tokens) and so is not valid JSON.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.UNPARSED_NOTE = exports.salvageReviews = void 0;
+/**
+ * Return every complete `{...}` object inside the `"reviews": [` array of a
+ * truncated JSON response. Strings are scanned with their escapes, so braces
+ * inside review text do not count. The trailing, incomplete object is dropped.
+ * Returns [] when no `reviews` array or no complete item is found.
+ */
+function salvageReviews(content) {
+    const key = content.search(/"reviews"\s*:\s*\[/);
+    if (key < 0)
+        return [];
+    let i = content.indexOf('[', key) + 1;
+    const items = [];
+    while (i < content.length) {
+        const start = content.indexOf('{', i);
+        if (start < 0)
+            break;
+        let depth = 0;
+        let inString = false;
+        let end = -1;
+        for (let j = start; j < content.length; j++) {
+            const c = content[j];
+            if (inString) {
+                if (c === '\\')
+                    j++;
+                else if (c === '"')
+                    inString = false;
+                continue;
+            }
+            if (c === '"')
+                inString = true;
+            else if (c === '{')
+                depth++;
+            else if (c === '}' && --depth === 0) {
+                end = j;
+                break;
+            }
+        }
+        if (end < 0)
+            break; // the cut-off item
+        try {
+            const item = JSON.parse(content.slice(start, end + 1));
+            if (item && typeof item === 'object' && typeof item.lgtm === 'boolean')
+                items.push(item);
+        }
+        catch {
+            // a malformed item: skip it, keep the others
+        }
+        i = end + 1;
+    }
+    return items;
+}
+exports.salvageReviews = salvageReviews;
+/** Shown instead of raw model output when nothing could be recovered. */
+exports.UNPARSED_NOTE = 'The review output for this file could not be parsed (the response was cut off or was not JSON), ' +
+    'so this file was not reviewed. Add the `re-review` label to run it again.';
 
 
 /***/ }),
