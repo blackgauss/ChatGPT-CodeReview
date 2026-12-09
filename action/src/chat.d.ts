@@ -10,7 +10,7 @@ export declare class Chat {
     private get isReasoningModel();
     private get reasoningEffortOption();
     private generatePrompt;
-    codeReview: (patch: string) => Promise<Array<{
+    codeReview: (patch: string, context?: string) => Promise<Array<{
         lgtm: boolean;
         review_comment: string;
         severity?: string;

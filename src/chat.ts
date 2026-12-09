@@ -62,7 +62,9 @@ export class Chat {
     return { reasoning_effort: effort };
   }
 
-  private generatePrompt = (patch: string) => {
+  // Patch 4: `context` (src/context.ts) goes after the shared instructions,
+  // so every call keeps the same prefix for the gateway's prefix cache.
+  private generatePrompt = (patch: string, context = '') => {
     const answerLanguage = process.env.LANGUAGE
         ? `Answer me in ${process.env.LANGUAGE},`
         : '';
@@ -83,12 +85,22 @@ export class Chat {
         'Review each hunk (marked by @@) separately and provide feedback for hunks that need improvement.\n' +
         'Ensure your response is a valid JSON object with a reviews array.\n';
 
+    if (context) {
+      return `${userPrompt}${jsonFormatRequirement} ${answerLanguage}
+
+${context}
+
+=== PATCH UNDER REVIEW ===
+${patch}
+`;
+    }
+
     return `${userPrompt}${jsonFormatRequirement} ${answerLanguage}:
     ${patch}
     `;
   };
 
-  public codeReview = async (patch: string): Promise<Array<{ lgtm: boolean, review_comment: string, severity?: string, hunk_header?: string }> | { lgtm: boolean, review_comment: string, severity?: string, hunk_header?: string }> => {
+  public codeReview = async (patch: string, context = ''): Promise<Array<{ lgtm: boolean, review_comment: string, severity?: string, hunk_header?: string }> | { lgtm: boolean, review_comment: string, severity?: string, hunk_header?: string }> => {
     if (!patch) {
       return {
         lgtm: true,
@@ -97,7 +109,7 @@ export class Chat {
     }
 
     console.time('code-review cost');
-    const prompt = this.generatePrompt(patch);
+    const prompt = this.generatePrompt(patch, context);
 
     const isReasoning = this.isReasoningModel;
 

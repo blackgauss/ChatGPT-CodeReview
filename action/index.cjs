@@ -147030,6 +147030,7 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.robot = void 0;
 const minimatch_1 = __nccwpck_require__(4501);
 const chat_js_1 = __nccwpck_require__(85365);
+const context_js_1 = __nccwpck_require__(98954);
 const loglevel_1 = __importDefault(__nccwpck_require__(78063));
 const OPENAI_API_KEY = 'OPENAI_API_KEY';
 const MAX_PATCH_COUNT = process.env.MAX_PATCH_LENGTH
@@ -147093,6 +147094,15 @@ const robot = (app) => {
             head: context.payload.pull_request.head.sha,
         });
         let { files: changedFiles, commits } = data.data;
+        // Patch 4: the whole PR's files, kept before a synchronize narrows
+        // changedFiles to the new commits, for the per-file context.
+        const prFiles = (data.data.files ?? []).map((f) => ({
+            filename: f.filename,
+            status: f.status,
+            additions: f.additions,
+            deletions: f.deletions,
+            patch: f.patch,
+        }));
         if (context.payload.action === 'synchronize') {
             // Try to detect the last commit we reviewed (by looking for our previous review)
             try {
@@ -147197,7 +147207,8 @@ const robot = (app) => {
                 continue;
             }
             try {
-                const res = await chat?.codeReview(patch);
+                const context_ = await reviewContext(context, file.filename, patch, prFiles, repo);
+                const res = await chat?.codeReview(patch, context_);
                 // res can be a single review or an array of reviews (one for each hunk)
                 const reviews = Array.isArray(res) ? res : [res];
                 for (const review of reviews) {
@@ -147286,6 +147297,31 @@ const matchPatterns = (patterns, path) => {
         }
     });
 };
+/** Patch 4: the per-file context block, or '' when REVIEW_CONTEXT_CHARS is unset. */
+async function reviewContext(context, filename, patch, prFiles, repo) {
+    const budget = (0, context_js_1.contextBudget)();
+    if (budget === 0)
+        return '';
+    let headText;
+    try {
+        const { data } = await context.octokit.repos.getContent({
+            owner: repo.owner,
+            repo: repo.repo,
+            path: filename,
+            ref: context.payload.pull_request.head.sha,
+        });
+        if (!Array.isArray(data) && data.type === 'file' && 'content' in data && data.encoding === 'base64') {
+            const text = Buffer.from(data.content, 'base64').toString('utf8');
+            // Read as data only; binary content is left out.
+            if (!text.includes('\u0000'))
+                headText = text;
+        }
+    }
+    catch (err) {
+        loglevel_1.default.info(`context: ${filename} head text unavailable`, err);
+    }
+    return (0, context_js_1.buildFileContext)({ filename, patch, headText }, prFiles, budget);
+}
 
 
 /***/ }),
@@ -147346,7 +147382,9 @@ class Chat {
         }
         return { reasoning_effort: effort };
     }
-    generatePrompt = (patch) => {
+    // Patch 4: `context` (src/context.ts) goes after the shared instructions,
+    // so every call keeps the same prefix for the gateway's prefix cache.
+    generatePrompt = (patch, context = '') => {
         const answerLanguage = process.env.LANGUAGE
             ? `Answer me in ${process.env.LANGUAGE},`
             : '';
@@ -147364,11 +147402,20 @@ class Chat {
             '}\n' +
             'Review each hunk (marked by @@) separately and provide feedback for hunks that need improvement.\n' +
             'Ensure your response is a valid JSON object with a reviews array.\n';
+        if (context) {
+            return `${userPrompt}${jsonFormatRequirement} ${answerLanguage}
+
+${context}
+
+=== PATCH UNDER REVIEW ===
+${patch}
+`;
+        }
         return `${userPrompt}${jsonFormatRequirement} ${answerLanguage}:
     ${patch}
     `;
     };
-    codeReview = async (patch) => {
+    codeReview = async (patch, context = '') => {
         if (!patch) {
             return {
                 lgtm: true,
@@ -147376,7 +147423,7 @@ class Chat {
             };
         }
         console.time('code-review cost');
-        const prompt = this.generatePrompt(patch);
+        const prompt = this.generatePrompt(patch, context);
         const isReasoning = this.isReasoningModel;
         const res = await this.openai.chat.completions.create({
             messages: [
@@ -147420,6 +147467,122 @@ class Chat {
     };
 }
 exports.Chat = Chat;
+
+
+/***/ }),
+
+/***/ 98954:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+// Patch 4: per-file review context.
+//
+// Upstream sends each file's patch alone, without even its filename, so the
+// model cannot check how a change fits the code around it or the rest of the
+// pull request. With REVIEW_CONTEXT_CHARS > 0, every call also gets:
+//   1. the name of the file under review and the PR's changed-file list;
+//   2. that file at the PR head: whole when small, else numbered excerpts
+//      around the changed lines;
+//   3. the other files' diffs, source files first, until the budget runs out.
+// The budget is in characters; 0 (the default) keeps upstream behaviour.
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.buildFileContext = exports.excerpts = exports.hunkRanges = exports.contextBudget = exports.EXCERPT_RADIUS = exports.WHOLE_FILE_MAX = void 0;
+exports.WHOLE_FILE_MAX = 60_000;
+exports.EXCERPT_RADIUS = 40;
+function contextBudget(env = process.env) {
+    const value = Number(env.REVIEW_CONTEXT_CHARS ?? 0);
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+exports.contextBudget = contextBudget;
+/** Changed line ranges on the new side, from a unified diff's hunk headers. */
+function hunkRanges(patch) {
+    const ranges = [];
+    for (const match of (patch ?? '').matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
+        const start = Number(match[1]);
+        const count = match[2] === undefined ? 1 : Number(match[2]);
+        ranges.push([start, start + Math.max(count, 1) - 1]);
+    }
+    return ranges;
+}
+exports.hunkRanges = hunkRanges;
+/** Numbered excerpts of `text` around `ranges`, `radius` lines each side, merged when they touch. */
+function excerpts(text, ranges, radius = exports.EXCERPT_RADIUS) {
+    const lines = text.split('\n');
+    const windows = ranges
+        .map(([a, b]) => [Math.max(1, a - radius), Math.min(lines.length, b + radius)])
+        .sort((x, y) => x[0] - y[0]);
+    const merged = [];
+    for (const window of windows) {
+        const last = merged[merged.length - 1];
+        if (last && window[0] <= last[1] + 1)
+            last[1] = Math.max(last[1], window[1]);
+        else
+            merged.push([...window]);
+    }
+    return merged
+        .map(([a, b]) => lines.slice(a - 1, b).map((line, i) => `${a + i}: ${line}`).join('\n'))
+        .join('\n…\n');
+}
+exports.excerpts = excerpts;
+const clip = (text, max) => text.length <= max ? text : `${text.slice(0, Math.max(0, max - 14))}\n… [truncated]`;
+const priority = (path) => (path.startsWith('src/') ? 0 : path.startsWith('scripts/') ? 1 : 2);
+/**
+ * The context block for one file's review call. `headText` is the file at the
+ * PR head (undefined for binary, removed or unreadable files); `prFiles` is the
+ * whole pull request, so a follow-up round reviewing only new commits still
+ * sees the rest.
+ */
+function buildFileContext(file, prFiles, budget) {
+    if (budget <= 0)
+        return '';
+    const header = [
+        '=== CONTEXT (reference only) ===',
+        `The patch below is from \`${file.filename}\`. Use this context only to check claims:`,
+        'how changed code is called, what a constant holds, what the rest of the file',
+        'does. Comment only on hunks of this patch; other files get their own call.',
+        '',
+        'Files changed in this pull request:',
+        ...prFiles.map((f) => `- ${f.filename} (${f.status}, +${f.additions ?? 0}/-${f.deletions ?? 0})`),
+        '',
+    ].join('\n');
+    let remaining = budget - header.length;
+    if (remaining <= 0)
+        return clip(header, budget);
+    const parts = [header];
+    if (file.headText !== undefined) {
+        const own = file.headText.length <= exports.WHOLE_FILE_MAX
+            ? `--- ${file.filename} at the PR head (whole file) ---\n${file.headText}`
+            : `--- ${file.filename} at the PR head (numbered excerpts around the changes) ---\n${excerpts(file.headText, hunkRanges(file.patch))}`;
+        const block = clip(own, Math.floor(remaining * 0.6));
+        parts.push(block);
+        remaining -= block.length + 1;
+    }
+    const others = prFiles
+        .filter((f) => f.filename !== file.filename && f.patch)
+        .sort((a, b) => priority(a.filename) - priority(b.filename));
+    if (others.length > 0 && remaining > 200) {
+        const title = '--- Other files in this pull request (diffs) ---';
+        const left = [];
+        const diffs = [];
+        let room = remaining - title.length - 1;
+        for (const other of others) {
+            const block = `### ${other.filename}\n${other.patch}`;
+            if (block.length + 2 <= room) {
+                diffs.push(block);
+                room -= block.length + 2;
+            }
+            else {
+                left.push(other.filename);
+            }
+        }
+        if (left.length > 0)
+            diffs.push(`(diffs not included, over budget: ${left.join(', ')})`);
+        parts.push([title, ...diffs].join('\n\n'));
+    }
+    return clip(parts.join('\n'), budget);
+}
+exports.buildFileContext = buildFileContext;
 
 
 /***/ }),
