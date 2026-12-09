@@ -2,6 +2,7 @@ import { Context, Probot } from 'probot';
 import { minimatch } from 'minimatch'
 
 import { Chat } from './chat.js';
+import { buildFileContext, contextBudget, type PrFile } from './context.js';
 import log from 'loglevel';
 
 const OPENAI_API_KEY = 'OPENAI_API_KEY';
@@ -88,6 +89,15 @@ export const robot = (app: Probot) => {
       });
 
       let { files: changedFiles, commits } = data.data;
+      // Patch 4: the whole PR's files, kept before a synchronize narrows
+      // changedFiles to the new commits, for the per-file context.
+      const prFiles: PrFile[] = (data.data.files ?? []).map((f) => ({
+        filename: f.filename,
+        status: f.status,
+        additions: f.additions,
+        deletions: f.deletions,
+        patch: f.patch,
+      }));
 
       if (context.payload.action === 'synchronize') {
         // Try to detect the last commit we reviewed (by looking for our previous review)
@@ -218,7 +228,8 @@ export const robot = (app: Probot) => {
           continue;
         }
         try {
-          const res = await chat?.codeReview(patch);
+          const context_ = await reviewContext(context, file.filename, patch, prFiles, repo);
+          const res = await chat?.codeReview(patch, context_);
           // res can be a single review or an array of reviews (one for each hunk)
           const reviews = Array.isArray(res) ? res : [res];
           
@@ -316,4 +327,33 @@ const matchPatterns = (patterns: string[], path: string) => {
       }
     }
   })
+}
+
+/** Patch 4: the per-file context block, or '' when REVIEW_CONTEXT_CHARS is unset. */
+async function reviewContext(
+  context: Context<'pull_request'>,
+  filename: string,
+  patch: string,
+  prFiles: PrFile[],
+  repo: { owner: string; repo: string },
+): Promise<string> {
+  const budget = contextBudget();
+  if (budget === 0) return '';
+  let headText: string | undefined;
+  try {
+    const { data } = await context.octokit.repos.getContent({
+      owner: repo.owner,
+      repo: repo.repo,
+      path: filename,
+      ref: context.payload.pull_request.head.sha,
+    });
+    if (!Array.isArray(data) && data.type === 'file' && 'content' in data && data.encoding === 'base64') {
+      const text = Buffer.from(data.content, 'base64').toString('utf8');
+      // Read as data only; binary content is left out.
+      if (!text.includes('\u0000')) headText = text;
+    }
+  } catch (err) {
+    log.info(`context: ${filename} head text unavailable`, err);
+  }
+  return buildFileContext({ filename, patch, headText }, prFiles, budget);
 }

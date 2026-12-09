@@ -249,4 +249,21 @@ describe("Chat", () => {
       })
     );
   });
+  test("patch 4: context goes after the shared instructions, before the patch", async () => {
+    const chat = new Chat("test-key");
+    await chat.codeReview("@@ -1 +1 @@\n+x", "=== CONTEXT (reference only) ===\nfrom `src/a.ts`");
+    const content: string = mockCreate.mock.calls[0][0].messages[0].content;
+    const ctx = content.indexOf("=== CONTEXT");
+    expect(ctx).toBeGreaterThan(content.indexOf("strict JSON format"));
+    expect(content.indexOf("=== PATCH UNDER REVIEW ===")).toBeGreaterThan(ctx);
+    expect(content.trimEnd().endsWith("+x")).toBe(true);
+  });
+
+  test("patch 4: without context the prompt is unchanged", async () => {
+    const chat = new Chat("test-key");
+    await chat.codeReview("@@ -1 +1 @@\n+x");
+    const content: string = mockCreate.mock.calls[0][0].messages[0].content;
+    expect(content).not.toContain("=== CONTEXT");
+    expect(content).not.toContain("PATCH UNDER REVIEW");
+  });
 });
