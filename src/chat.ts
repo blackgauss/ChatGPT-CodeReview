@@ -1,4 +1,5 @@
 import { OpenAI, AzureOpenAI } from 'openai';
+import { salvageReviews, UNPARSED_NOTE } from './salvage';
 
 const reasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 
@@ -112,8 +113,9 @@ ${patch}
     const prompt = this.generatePrompt(patch, context);
 
     const isReasoning = this.isReasoningModel;
+    const baseMaxTokens = process.env.max_tokens ? +process.env.max_tokens : undefined;
 
-    const res = await this.openai.chat.completions.create({
+    const call = (maxTokens: number | undefined) => this.openai.chat.completions.create({
       messages: [
         {
           role: 'user',
@@ -125,34 +127,66 @@ ${patch}
         temperature: +(process.env.temperature || 0) || 1,
         top_p: +(process.env.top_p || 0) || 1,
       }),
-      max_tokens: process.env.max_tokens ? +process.env.max_tokens : undefined,
+      max_tokens: maxTokens,
       ...this.reasoningEffortOption,
       response_format: { type: "json_object" },
     });
 
-    console.timeEnd('code-review cost');
-
-    if (res.choices.length) {
+    const parse = (content: string) => {
       try {
-        const json = JSON.parse(res.choices[0].message.content || "");
+        const json = JSON.parse(content);
         // If response has a 'reviews' array, return it directly
         if (json.reviews && Array.isArray(json.reviews)) {
           return json.reviews;
         }
         // Otherwise, treat as a single review response
         return json;
-      } catch (e) {
-        return {
-          lgtm: false,
-          hunk_header: patch.split('\n')[0].startsWith('@@') ? patch.split('\n')[0] : undefined,
-          review_comment: res.choices[0].message.content || ""
-        }
+      } catch {
+        return undefined;
+      }
+    };
+
+    const res = await call(baseMaxTokens);
+    console.timeEnd('code-review cost');
+    if (!res.choices.length) {
+      return {
+        lgtm: true,
+        review_comment: ""
       }
     }
 
-    return {
-      lgtm: true,
-      review_comment: ""
+    const content = res.choices[0].message.content || "";
+    const parsed = parse(content);
+    let retryContent = "";
+    if (parsed !== undefined) return parsed;
+
+    // Patch 5: the response did not parse, usually because it hit max_tokens
+    // mid-JSON. Retry once with double the budget (4096 when unset), then
+    // recover the complete items, and never post raw model output.
+    console.warn(`review response did not parse (finish_reason=${res.choices[0].finish_reason}); retrying with more tokens`);
+    try {
+      const retry = await call((baseMaxTokens ?? 4096) * 2);
+      if (retry.choices.length) {
+        retryContent = retry.choices[0].message.content || "";
+        const retried = parse(retryContent);
+        if (retried !== undefined) return retried;
+        console.warn(`retry did not parse either (finish_reason=${retry.choices[0].finish_reason}); salvaging`);
+      }
+    } catch (e) {
+      console.warn(`retry failed: ${e}; salvaging the first response`);
     }
+
+    // Keep whichever response yields more complete items.
+    const fromFirst = salvageReviews(content);
+    const fromRetry = salvageReviews(retryContent);
+    const salvaged = fromRetry.length >= fromFirst.length ? fromRetry : fromFirst;
+    if (salvaged.length) return salvaged;
+
+    return {
+      lgtm: false,
+      severity: 'nit',
+      hunk_header: patch.split('\n')[0].startsWith('@@') ? patch.split('\n')[0] : undefined,
+      review_comment: UNPARSED_NOTE,
+    };
   };
 }

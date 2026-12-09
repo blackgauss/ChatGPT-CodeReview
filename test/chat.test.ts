@@ -267,3 +267,56 @@ describe("Chat", () => {
     expect(content).not.toContain("PATCH UNDER REVIEW");
   });
 });
+
+// Patch 5: truncated responses are retried, salvaged, never posted raw.
+describe("Chat truncated responses (patch 5)", () => {
+  const P = "@@ -1,3 +1,4 @@\n+new line\n old line";
+  const truncated =
+    '{\n "reviews": [\n  {"hunk_header": "@@ -1,3 +1,4 @@", "lgtm": true, "review_comment": "", "severity": "nit"},\n' +
+    '  {"hunk_header": "@@ -9,2 +9,3 @@", "lgtm": false, "review_comment": "a brace } and a \\"quote\\" inside", "severity": "nit"},\n' +
+    '  {"hunk_header": "@@ -20,1 +20,2 @@", "lgtm": false, "review_comment": "Failing input: x is cut';
+  const reply = (content: string, finish = "stop") => ({ choices: [{ message: { content }, finish_reason: finish }] });
+
+  beforeEach(() => mockCreate.mockReset());
+
+  test("retries once with double max_tokens and uses a parsing retry", async () => {
+    process.env.max_tokens = "4096";
+    mockCreate
+      .mockResolvedValueOnce(reply(truncated, "length"))
+      .mockResolvedValueOnce(reply('{"reviews": [{"lgtm": false, "review_comment": "ok", "severity": "blocker"}]}'));
+    const res = await new Chat("k").codeReview(P);
+    expect(mockCreate).toHaveBeenCalledTimes(2);
+    expect(mockCreate.mock.calls[1][0].max_tokens).toBe(8192);
+    expect(res).toEqual([{ lgtm: false, review_comment: "ok", severity: "blocker" }]);
+  });
+
+  test("salvages complete items when the retry is truncated too", async () => {
+    delete process.env.max_tokens;
+    mockCreate.mockResolvedValue(reply(truncated, "length"));
+    const res = await new Chat("k").codeReview(P);
+    expect(mockCreate.mock.calls[1][0].max_tokens).toBe(8192);
+    expect(Array.isArray(res)).toBe(true);
+    expect((res as any[]).length).toBe(2);
+    expect((res as any[])[1].review_comment).toBe('a brace } and a "quote" inside');
+  });
+
+  test("never posts raw output when nothing can be recovered", async () => {
+    mockCreate.mockResolvedValue(reply("not json at all {"));
+    const res: any = await new Chat("k").codeReview(P);
+    expect(res.review_comment).toMatch(/could not be parsed/);
+    expect(res.review_comment).not.toContain("not json");
+    expect(res.severity).toBe("nit");
+  });
+
+  test("salvages the first response when the retry call throws", async () => {
+    mockCreate.mockResolvedValueOnce(reply(truncated, "length")).mockRejectedValueOnce(new Error("timeout"));
+    const res = await new Chat("k").codeReview(P);
+    expect((res as any[]).length).toBe(2);
+  });
+
+  test("a parsing first response makes one call", async () => {
+    mockCreate.mockResolvedValue(reply('{"reviews": []}'));
+    await new Chat("k").codeReview(P);
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+});
