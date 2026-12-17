@@ -147093,7 +147093,7 @@ const robot = (app) => {
             base: context.payload.pull_request.base.sha,
             head: context.payload.pull_request.head.sha,
         });
-        let { files: changedFiles, commits } = data.data;
+        let { files: changedFiles } = data.data;
         // Patch 4: the whole PR's files, kept before a synchronize narrows
         // changedFiles to the new commits, for the per-file context.
         const prFiles = (data.data.files ?? []).map((f) => ({
@@ -147122,37 +147122,25 @@ const robot = (app) => {
                     // carries a severity-count suffix on top.
                     .find((r) => r.body && (r.body.startsWith('Code review by') || r.body.startsWith('LGTM')));
                 if (botReview?.commit_id) {
-                    const { data: { files, commits: newCommits }, } = await context.octokit.repos.compareCommits({
+                    const { data: { files }, } = await context.octokit.repos.compareCommits({
                         owner: repo.owner,
                         repo: repo.repo,
                         base: botReview.commit_id,
                         head: context.payload.pull_request.head.sha,
                     });
                     changedFiles = files;
-                    commits = newCommits;
                 }
-                else if (commits.length >= 2) {
-                    // fallback: compare last two commits in the PR
-                    const { data: { files }, } = await context.octokit.repos.compareCommits({
-                        owner: repo.owner,
-                        repo: repo.repo,
-                        base: commits[commits.length - 2].sha,
-                        head: commits[commits.length - 1].sha,
-                    });
-                    changedFiles = files;
-                }
+                // No previous review found: there is nothing incremental to review,
+                // so keep the full PR diff (changedFiles as initialised above).
+                // Narrowing to the last two commits instead made an unreviewed PR
+                // review nothing at all when its first real push was a no-op or
+                // touched only ignored files (harness #127: "no change found" on
+                // the recovery push, exit green, still unreviewed).
             }
             catch (err) {
-                loglevel_1.default.debug('failed to detect previous bot review, falling back', err);
-                if (commits.length >= 2) {
-                    const { data: { files }, } = await context.octokit.repos.compareCommits({
-                        owner: repo.owner,
-                        repo: repo.repo,
-                        base: commits[commits.length - 2].sha,
-                        head: commits[commits.length - 1].sha,
-                    });
-                    changedFiles = files;
-                }
+                // Same rule on the error path: an unreviewed PR reviews its full
+                // diff, never a slice of it.
+                loglevel_1.default.debug('failed to detect previous bot review, using full diff', err);
             }
         }
         loglevel_1.default.debug('changedFiles:', changedFiles);
